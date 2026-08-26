@@ -172,7 +172,32 @@ in single-thread and multi-thread SIMT configurations.
 
 ---
 
-## Core-3 data corruption under 4-way concurrent block execution (OPEN, unresolved)
+## Core-3 data corruption under 4-way concurrent block execution (RETRACTED -- not an RTL bug)
+
+**Update:** traced address-by-address after the initial report below and
+found the real cause: a test-authoring bug in `test_sobel_edge.py`, not
+RTL. That test used `in_base=0` for an 18x18 (324-word) padded image,
+which silently overlaps `PARAM_BASE` (`0x100` = 256, see
+`Src/Top_level_GPU/tests/common.py`) -- the kernel's own 6 parameters
+(`in_base, out_base, w_gx_base, w_gy_base, W_out, W_padded`) live at
+words 256-261. Any padded-pixel address >= 256 read back a stale
+parameter value instead of the intended (zero) pixel. This only started
+happening once the image was large enough for its padded region to reach
+address 256, which is exactly the H=16+ / num_blocks>=4 threshold that
+made it look like a concurrency-triggered RTL bug -- traced with
+`data_memory_model(..., debug=True)` and confirmed: `mem[257] =>
+0x00002000` was `out_base`'s own parameter value (`0x101` = word 257),
+not garbage. Fixed by moving `in_base` to `0x1000`, clear of both
+`PARAM_BASE` and the accel ctrl window (`0x1F0-0x1FF`); re-ran at
+H=24/num_blocks=6 (full 4-core concurrency, two dispatch waves) and it
+passed bit-exact. **No RTL changes are needed.** Left the original
+(incorrect) report below for the record -- the diagnostic process itself
+(ruling out compiler/testbench-loop causes, tracing to a specific
+address) was sound; the conclusion it initially pointed toward was wrong
+because a live hypothesis (address-space collision with kernel params)
+hadn't been checked yet.
+
+### Original (incorrect) report
 
 ### Context
 
@@ -265,3 +290,93 @@ Not fixed. `test_sobel_edge.py` deliberately stays at H=12 (num_blocks=3)
 so `make test` remains green while this is open -- not a workaround, a
 known limitation until the RTL is debugged. Once fixed, widen that test
 back to H>=16 to add 4-core-concurrency coverage.
+
+---
+
+## Porter capstone: launch plan built as one batch read back zeros instead of real RTL output (FIXED, host-tooling bug not RTL)
+
+### Context
+
+Part 1c's model-porter capstone (`test_porter_dscnn_autoderive.py`)
+auto-derives DS-CNN's entire 11-kernel-launch pipeline and runs it
+against real RTL, expected to match `test_dscnn_chain.py`'s hand-written
+pipeline bit-exact. Every individual number the auto-derivation produces
+(weights, bias_eff, mult, shift, in_zp, out_zp, padding shapes -- all of
+it) had already been independently verified bit-exact against the real
+model's reference values in pure-Python tests before this RTL run.
+
+### Symptom
+
+The real RTL run completed (17 minutes wall-clock, 6.56M cycles, no
+timeout/crash) but the final softmax output was wrong -- suspiciously
+*flat*: `rtl_out` spanned only [-117,-110] (range 7) vs. the correct
+`host_out` spanning [-122,-85] (range 37), consistent with the FC layer
+receiving a much less discriminative signal than it should have.
+
+### Root cause
+
+`launch_plan.py`'s `build_dscnn_launch_plan` (as originally written)
+built the ENTIRE 11-step launch plan as one synchronous Python function
+call, before any kernel had actually been launched on the DUT. For
+depthwise stages, host-side repadding needs to read back the PREVIOUS
+stage's real output (`read_plane(data_memory, prev_out_base + ...)`
+inside `write_padded_channel_plane`'s caller) -- but since the whole
+plan was built upfront, `prev_out_base` pointed at an address nothing
+had written yet (real RTL execution for stem/dw0/pw0/etc. only happens
+AFTER the plan-building function returns), so every depthwise stage's
+input past the very first one was silently padded from zeros/garbage
+instead of the real prior activation.
+
+`test_dscnn_chain.py`'s original hand-written code never had this bug
+because it naturally interleaves: launch stem, `await` its real
+completion, THEN build dw0's padded input (data_memory now genuinely
+holds stem's real output), launch dw0, await, etc. Phase 1's pure-Python
+tests for the extracted `build_dscnn_launch_plan` function didn't catch
+this either -- they checked address/value correctness using a synthetic
+all-zero/all-one image and only spot-checked STEM's padding (the one
+stage whose input comes directly from `features_int8`, never from a
+read-back of a previous stage's output) -- a real blind spot in test
+design, not just in the implementation.
+
+### Fix
+
+Converted `build_dscnn_launch_plan` into a generator,
+`iter_dscnn_launch_plan`, that yields one `LaunchStep` at a time. The
+caller drives real RTL execution (`await launch_kernel(...)`) between
+each `next()`/loop iteration via a plain `for step in
+iter_dscnn_launch_plan(...): ...` loop -- Python generators only resume
+past a `yield` when the caller asks for the next item, which a `for`
+loop only does after the current iteration's body (including the
+`await`) has fully run. `data_memory`/`alloc` are now caller-supplied
+(not returned), so the caller's real RTL writes and the generator's
+future read-backs share the same mutable dict by construction.
+
+Added `test_repad_reads_caller_supplied_stage_output` to
+`test_launch_plan.py` -- the test that would have caught this: drives
+the generator step by step, injects a distinctive fake "RTL output"
+right after the stem step (mirroring what a real `await
+launch_kernel(...)` would leave in `data_memory`), and confirms dw0's
+padded input actually reflects it. All prior Phase 1 tests still pass
+unmodified in behavior (only updated to the new generator call shape).
+
+### Files changed
+
+```text
+Src/Top_level_GPU/tests/porter/launch_plan.py
+Src/Top_level_GPU/tests/porter/test_launch_plan.py
+Src/Top_level_GPU/tests/porter/test_porter_dscnn_autoderive.py
+```
+
+### Verification
+
+Full porter test suite (23 tests) green after the fix. Capstone RTL
+re-run (real WAV file, real RTL, 6,565,826 cycles, ~18.4 min wall-clock):
+`rtl_out == host_out` bit-for-bit, all 18 softmax output elements
+identical:
+```text
+rtl_out =[-122,-119,-85,-96,-121,-117,-119,-107,-120,-121,-118,-116,-114,-112,-119,-119,-113,-118]
+host_out=[-122,-119,-85,-96,-121,-117,-119,-107,-120,-121,-118,-116,-114,-112,-119,-119,-113,-118]
+```
+Confirms the porter's ONNX-graph-driven derivation produces a real RTL
+pipeline output identical to `test_dscnn_chain.py`'s independent
+hand-written pipeline. Part 1c Phase 2 capstone: PASSED.

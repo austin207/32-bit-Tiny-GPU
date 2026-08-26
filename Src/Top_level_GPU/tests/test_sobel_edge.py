@@ -50,7 +50,7 @@ def u32_to_signed8(word):
 async def test_sobel_edge(dut):
     """
     Real (not toy) end-to-end test for the Sobel edge-detection kernel:
-    generates a 12x12 synthetic grayscale image (a filled circle -- gives
+    generates a 24x24 synthetic grayscale image (a filled circle -- gives
     a visually obvious edge ring), runs sobel_edge.axelc on real RTL, and
     checks the output bit-exact against sobel_reference() -- an
     independent Python/numpy implementation of the same fma/relu/clamp
@@ -61,22 +61,27 @@ async def test_sobel_edge(dut):
     interpreter" discipline but for a task where the human eye is itself
     a legitimate check).
 
-    H=12 is deliberately kept at num_blocks=H/4=3, NOT 4 -- diagnosed
-    during this kernel's bring-up (see docs/known_issues.md /
-    project_sobel_4core_corruption memory): with exactly 4 blocks
-    concurrent on all 4 cores, core 3 produces data-independent garbage
-    on a subset of columns (reproduced even with an all-zero input whose
-    correct output is 0 everywhere). 2-3 concurrent blocks are clean.
-    This is a real RTL bug, not a kernel/compiler bug -- flagged
-    separately for the user's own RTL debugging, not routed around
-    silently. Once fixed, this test should be widened back to H>=16 to
-    exercise full 4-core concurrency.
+    H=24 is a multiple of 4 (num_blocks=H/4=6, blockDim=4, two dispatch
+    waves) so row = blockIdx*4 + threadIdx covers every output row
+    exactly once, same constraint dscnn_dwconv.axelc has on channel
+    counts.
+
+    in_base MUST stay clear of PARAM_BASE (0x100 = 256, see common.py) --
+    an earlier version of this test used in_base=0 with an 18x18 (324
+    word) padded region, which silently overlapped the kernel's own
+    parameter block and read back stale param values as "pixels" for
+    every row/col whose padded address landed >= 256. That looked exactly
+    like a 4-core RTL corruption bug (only surfaced once the image was
+    large enough to reach address 256) until traced address-by-address --
+    see docs/debug_log.md's retraction note. Real fix: keep every buffer
+    address comfortably clear of both PARAM_BASE and the accel ctrl
+    window (0x1F0-0x1FF).
     """
-    H, W = 12, 12
+    H, W = 24, 24
     pad = 1
     H_padded, W_padded = H + 2 * pad, W + 2 * pad
 
-    in_base, out_base = 0, 0x2000
+    in_base, out_base = 0x1000, 0x2000
     w_gx_base, w_gy_base = 0x3000, 0x3020
 
     img = make_test_image(H, W, pattern="circle")
