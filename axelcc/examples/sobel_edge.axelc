@@ -1,0 +1,41 @@
+// Sobel edge-detection kernel: 3x3 Gx/Gy convolution over a padded
+// grayscale image (signed int8, centered: pixel - 128, matching this
+// project's TFLite-style symmetric int8 convention used throughout the
+// DS-CNN pipeline), gradient magnitude approximated as |Gx| + |Gy| (L1
+// norm -- no sqrt in this ISA), clamped to the int8 range for output.
+//
+// One thread per output row (row = blockIdx*4 + threadIdx), looping over
+// columns -- same row/channel-parallel pattern as dscnn_dwconv.axelc.
+// Host pre-fills the padded input's border with 0 (the zero-point of the
+// pixel-128-centered convention) before launch, same padding idiom as the
+// DS-CNN kernels (axelcc's `if` can't express a 2D bounds check in one
+// comparison, sema.c:64-79).
+//
+// Sobel weights are fixed integer constants (Gx = [-1,0,1,-2,0,2,-1,0,1],
+// Gy = [-1,-2,-1,0,0,0,1,2,1]), passed as two 9-element memory arrays
+// (w_gx_base/w_gy_base) rather than hardcoded, mirroring dwconv's
+// per-channel weight-array read idiom -- no requantization needed here
+// (these are exact integer weights, not model-derived quantized values).
+//
+// abs(x) is built from two existing relu() calls (relu(x) + relu(-x))
+// rather than wiring a new opcode -- MAX/MIN exist in hardware but are
+// deliberately unwired per the DS-CNN plan, and this avoids touching the
+// compiler at all for this kernel.
+kernel void sobel_edge(
+    int in_base, int out_base, int w_gx_base, int w_gy_base,
+    int W_out, int W_padded
+) {
+    int row = blockIdx * 4 + threadIdx;
+
+    for (int col = 0; col < W_out; col++) {
+        int gx = 0;
+        int gy = 0;
+        for (int tap = 0; tap < 9; tap++) {
+            int pix = mem[in_base + (row + tap / 3) * W_padded + (col + tap % 3)];
+            gx = fma(pix, mem[w_gx_base + tap], gx);
+            gy = fma(pix, mem[w_gy_base + tap], gy);
+        }
+        mem[out_base + row * W_out + col] =
+            clamp(relu(gx) + relu(-gx) + relu(gy) + relu(-gy));
+    }
+}

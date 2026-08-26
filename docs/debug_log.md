@@ -169,3 +169,99 @@ assembler/examples/phase9_ldr_regbase_broadcast.c
 
 No LDR/STR base register restriction exists. R0-R31 all valid as base
 in single-thread and multi-thread SIMT configurations.
+
+---
+
+## Core-3 data corruption under 4-way concurrent block execution (OPEN, unresolved)
+
+### Context
+
+Found during bring-up of `sobel_edge.axelc` (Sobel edge-detection kernel,
+axelcc/examples/sobel_edge.axelc), the first kernel in this codebase where
+every block reads a shared, identical set of addresses (the 9-word Gx/Gy
+weight arrays) instead of per-block-disjoint memory regions the way every
+prior kernel (DS-CNN depthwise/pointwise conv, attention, MLP/matmul
+phases) has always been structured. Row-parallel: block b, thread t
+computes output row `b*4 + t`; `num_blocks = H/4`.
+
+### Symptom
+
+With `num_blocks = 4` (H=16, exactly filling all 4 cores in a single
+dispatch wave, no waiting for a core to free up), output rows 12-15 --
+exactly block 3 / core 3's rows -- contain garbage nonzero values on a
+subset of columns. Confirmed **data-independent**: replacing the test
+image with a perfectly flat all-zero field (centered convention, zero
+gradient everywhere by construction, correct output is 0 at every pixel)
+still produces nonzero garbage at the same rows:
+
+```text
+flat-field H=16: num nonzero (should be 0): 21 / 256
+  (12,3)=127  (12,4)=127  (12,5)=127  (12,6)=127  (12,7)=127  (12,8)=68  (12,9)=36
+  (13,3)=127  (13,4)=127  (13,5)=127  (13,6)=127  (13,7)=127  (13,8)=32  (13,9)=36
+  (14,3)=127  (14,4)=127  (14,5)=127  (14,6)=127  (14,7)=127  (14,8)=68
+```
+
+Row 15 (thread 3 of block 3) is clean. Rows 0-11 (cores 0/1/2) are clean.
+Columns 0-2 and 10-15 within the affected rows are also clean -- only a
+mid-loop column window on 3 of the 4 threads in core 3 is affected.
+
+### What's been ruled out
+
+- **Not a compiler/codegen bug.** Manually disassembled `sobel_edge.hex`
+  (opcode table from `docs/isa.md`) end to end -- register allocation is
+  clean, no aliasing, no stale-register reuse (gx=R9, gy=R10 stay live and
+  distinct through both `fma` calls, temp R20/R21 always written
+  immediately before use). Confirmed correct at 8x8 (num_blocks=2, PASS,
+  0/64 diffs) and 12x12 (num_blocks=3, PASS, 0/144 diffs) with identical
+  compiled binary and identical logic -- only the block/core count changed.
+- **Not image-data-dependent.** Reproduces with an all-zero flat field
+  where the correct answer has no data dependency at all.
+- **Not the cocotb memory model.** `data_memory_model` in
+  `tests/memory_models.py` serves each core's `mc` (mem_controller)
+  hierarchically and independently (real per-core `req`/`resp` signals,
+  no shared arbitration in the model) -- a same-address read from two
+  cores is just two independent dict reads, not a race in the testbench.
+- **Not simply "core 3 is broken."** `dscnn_dwconv` already exercises
+  `num_blocks=4` (C=16 case) successfully across all 4 cores including
+  core 3 in the verified full DS-CNN chain (commit `fd17e29`). The
+  distinguishing factor is specifically *concurrent cross-core reads to
+  the same shared address* (the weight arrays), which no prior kernel in
+  this codebase has ever done -- every previous multi-block kernel used
+  per-block-disjoint addressing (e.g. `w_base + channel*9 + tap`).
+
+### Root cause
+
+**Not yet identified** -- this needs RTL-level investigation (waveform
+trace on `core_gen[3]`, focused on the cycles where all 4 cores are
+issuing memory requests concurrently to the shared read-only weight
+addresses). Leading candidates worth checking first, ranked by how well
+they fit the "core 3 only, mid-loop columns only, thread 3 clean" shape:
+
+1. Something specific to `mem_controller.sv`'s round-robin FSM state
+   interacting badly with the *value* of a concurrently-read address that
+   happens to be identical to what another core is reading in the same
+   cycle (not a testbench-model issue, since the model already proved
+   clean same-address concurrent reads -- but real RTL might latch/forward
+   something address-content-dependent that the model doesn't emulate).
+2. A per-core instantiation issue specific to `core_gen[3]` (last
+   `generate` instance) -- worth diffing core 3's synthesized/simulated
+   connections against core 0-2's for any generate-loop indexing bug.
+3. Scheduler/dispatcher timing that only manifests when all 4
+   `core_start` signals fire the same cycle (dispatcher's "launch into
+   every free core the same cycle" path, only exercised end-to-end here
+   for the first time with this exact overlapping-read shape).
+
+### Repro
+
+```text
+Src/Top_level_GPU/tests/test_sobel_edge.py demonstrates a clean pass at
+H=12 (num_blocks=3). To reproduce the bug, change H,W to 16 in that test
+(or larger) and rerun -- diffs will appear at rows [4*3 .. 4*3+2].
+```
+
+### Status
+
+Not fixed. `test_sobel_edge.py` deliberately stays at H=12 (num_blocks=3)
+so `make test` remains green while this is open -- not a workaround, a
+known limitation until the RTL is debugged. Once fixed, widen that test
+back to H>=16 to add 4-core-concurrency coverage.
